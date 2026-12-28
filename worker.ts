@@ -3,6 +3,8 @@ import { handleProxy, type ProxyEnv } from './functions/api/proxy'
 import type { McpEnv } from './functions/mcp/types'
 
 export interface Env extends ProxyEnv, McpEnv {
+  AUTH_USER?: string
+  AUTH_PASSWORD?: string
   ASSETS: {
     fetch: (request: Request) => Promise<Response>
   }
@@ -31,8 +33,96 @@ function notFoundResponse(method: string): Response {
   })
 }
 
+
+// --- Basic auth guard (added in fork: private deployment) ---
+// Credentials come from Worker secrets AUTH_USER / AUTH_PASSWORD.
+// Anti-brute-force: per-IP failure counter in Cache API; after 10 failures
+// within 10 minutes the IP gets 429 for the rest of the window, and every
+// failed attempt is delayed ~1s.
+const AUTH_MAX_FAILURES = 10
+const AUTH_WINDOW_SECONDS = 600
+
+function timingSafeEqual(a: string, b: string): boolean {
+  const enc = new TextEncoder()
+  const ba = enc.encode(a)
+  const bb = enc.encode(b)
+  let diff = ba.length ^ bb.length
+  const len = Math.max(ba.length, bb.length)
+  for (let i = 0; i < len; i++) {
+    diff |= (ba[i % ba.length] || 0) ^ (bb[i % bb.length] || 0)
+  }
+  return diff === 0
+}
+
+async function authFailureCount(ip: string): Promise<number> {
+  try {
+    const cache = caches.default
+    const res = await cache.match(new Request(`https://auth-guard.invalid/${ip}`))
+    if (!res) return 0
+    return parseInt(await res.text(), 10) || 0
+  } catch {
+    return 0
+  }
+}
+
+async function recordAuthFailure(ip: string, count: number): Promise<void> {
+  try {
+    const cache = caches.default
+    await cache.put(
+      new Request(`https://auth-guard.invalid/${ip}`),
+      new Response(String(count), {
+        headers: { 'Cache-Control': `public, max-age=${AUTH_WINDOW_SECONDS}` },
+      }),
+    )
+  } catch {
+    // best effort only
+  }
+}
+
+async function checkAuth(request: Request, env: Env): Promise<Response | null> {
+  if (!env.AUTH_PASSWORD) return null // not configured: open (setup phase)
+  const ip = request.headers.get('CF-Connecting-IP') || 'unknown'
+  const failures = await authFailureCount(ip)
+  if (failures >= AUTH_MAX_FAILURES) {
+    return new Response('Too many failed attempts. Try again later.', {
+      status: 429,
+      headers: { 'Retry-After': String(AUTH_WINDOW_SECONDS), 'Cache-Control': 'no-store' },
+    })
+  }
+  const header = request.headers.get('Authorization') || ''
+  let ok = false
+  if (header.startsWith('Basic ')) {
+    try {
+      const decoded = atob(header.slice(6))
+      const sep = decoded.indexOf(':')
+      const user = decoded.slice(0, sep)
+      const pass = decoded.slice(sep + 1)
+      ok =
+        timingSafeEqual(user, env.AUTH_USER || 'lfmeng') &&
+        timingSafeEqual(pass, env.AUTH_PASSWORD)
+    } catch {
+      ok = false
+    }
+  }
+  if (ok) return null
+  if (header) {
+    await recordAuthFailure(ip, failures + 1)
+    await new Promise((r) => setTimeout(r, 1000))
+  }
+  return new Response('Authentication required', {
+    status: 401,
+    headers: {
+      'WWW-Authenticate': 'Basic realm="ai-pose-gallery", charset="UTF-8"',
+      'Cache-Control': 'no-store',
+    },
+  })
+}
+// --- end auth guard ---
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
+    const authResponse = await checkAuth(request, env)
+    if (authResponse) return authResponse
     const url = new URL(request.url)
 
     // Handle Streamable HTTP MCP server at /mcp and /api/mcp
